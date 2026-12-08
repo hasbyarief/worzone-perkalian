@@ -1,34 +1,87 @@
-# Worm Zone Perkalian — LAN Multiplayer
+# Worm Zone Perkalian — WebRTC Multiplayer
 
-This branch introduces the LAN room/server foundation while preserving the original single-player game.
+## Arsitektur yang disepakati
+- 2–5 pemain melalui browser.
+- Game tetap berbasis HTML Canvas, CSS, dan JavaScript asli.
+- Firebase Hosting untuk distribusi melalui `web.app`.
+- Firebase Realtime Database hanya untuk signaling awal WebRTC (offer, answer, ICE candidates, dan metadata room sementara).
+- WebRTC DataChannel untuk seluruh paket gameplay setelah koneksi terbentuk.
+- Cloud Firestore disiapkan untuk leaderboard setelah pertandingan.
+- Tidak ada Node.js game server, Socket.IO, atau Firebase write untuk posisi/gerakan/tick gameplay.
 
-## Locked match rules
-- 2–5 human players in one room.
-- Host runs the Node.js server on a Windows PC.
-- Players connect from the same Wi-Fi/LAN.
-- Each player has independent Stage 1–10 progress and quiz state.
-- Player-vs-player collisions award a kill; the victim respawns and continues.
-- The match records both the first Stage 10 finisher (Stage Champion) and the highest-score player at match end (Score Champion).
-- Bots and all existing Worm Zone mechanics remain enabled.
+## Tahap 1 — fondasi signaling
+File:
+- `firebase-config.js`: konfigurasi Firebase Web App (isi sendiri dari Firebase Console).
+- `multiplayer-signaling.js`: helper browser untuk membuat room sebagai Host dan bergabung sebagai peer.
+- `index.html`: sengaja belum diubah agar mekanisme game asli tetap aman.
 
-## Run the LAN server (Windows)
-1. Install Node.js LTS on the Host PC.
-2. Open this repository folder in Terminal.
-3. Run `npm install`.
-4. Run `npm run start:lan`.
-5. Allow Node.js through Windows Defender Firewall on Private networks.
-6. Players open `http://HOST-LAN-IP:3000` on the same Wi-Fi.
+### Prasyarat Firebase
+Di Firebase Console untuk project game:
+1. Tambahkan Firebase Web App.
+2. Aktifkan Authentication > Sign-in method > Anonymous.
+3. Buat Realtime Database di region terdekat (misalnya Singapore/asia-southeast1).
+4. Isi nilai `firebaseConfig` pada `firebase-config.js`.
+5. Aktifkan Firebase Hosting untuk deployment berikutnya.
 
-Find the Host IP with `ipconfig` (IPv4 Address, e.g. 192.168.1.10).
+Contoh Realtime Database Rules untuk prototipe signaling:
+```json
+{
+  "rules": {
+    "rooms": {
+      "$room": {
+        ".read": "auth != null",
+        ".write": "auth != null",
+        ".validate": "newData.hasChildren(['hostId', 'hostUid', 'status', 'createdAt'])",
+        "peers": {
+          "$peer": {
+            ".read": "auth != null",
+            ".write": "auth != null"
+          }
+        }
+      }
+    }
+  }
+}
+```
+Rules di atas adalah aturan prototipe yang mengharuskan login anonim, bukan kontrol akses room yang kuat. Sebelum rilis publik, rules perlu diperketat agar peserta hanya dapat membaca/menulis signaling room yang diikutinya dan host saja yang dapat mengubah status room. Kode room bukan rahasia autentikasi.
 
-## Architecture
-- `index.html`: original Canvas game; multiplayer client integration is the next client-side phase.
-- `server.js`: room creation/join, 5-player cap, host start, player state relay, kill/progress events and 20 Hz snapshots.
-- Firebase Hosting (`web.app`) remains the public distribution endpoint.
-- Firestore is reserved for final leaderboard submissions; it is not used for live movement or game ticks.
+### Kontrak API browser
+```js
+import { createHostRoom, joinRoom } from "./multiplayer-signaling.js";
 
-## Important implementation status
-The server foundation is not yet a complete playable multiplayer release. The existing game client still needs the LAN lobby, Socket.IO client integration, remote-worm rendering, authoritative PvP collision/respawn hooks, independent per-player quiz/stage state, and Firestore leaderboard submission. Do not deploy this branch as a finished multiplayer build yet.
+const host = await createHostRoom({
+  name: "Host",
+  onPeer: ({ peerId, channel }) => {
+    channel.onmessage = (event) => {
+      const packet = JSON.parse(event.data);
+      // Tahap berikutnya: proses input gameplay pemain.
+    };
+  },
+  onStatus: console.log
+});
+// host.roomCode -> bagikan kepada pemain
+// host.broadcast({ type: "ping", at: Date.now() });
+// await host.close();
 
-## Security and trust
-The current LAN server is intended for a trusted private network prototype. Player state and kill reports are client-originated and must be made server-authoritative before exposing it to untrusted networks. Never put Firebase service-account credentials in browser code or this repository.
+const guest = await joinRoom({
+  roomCode: "ABCDE",
+  name: "Pemain 2",
+  onData: (packet) => console.log(packet),
+  onStatus: console.log
+});
+// guest.send({ type: "ping", at: Date.now() });
+// await guest.close();
+```
+
+## Catatan teknis dan batasan
+- Tahap 1 menyediakan fondasi signaling; belum ada lobby UI atau integrasi gameplay.
+- DataChannel dibuat reliable dan ordered untuk paket kontrol/gameplay awal. Optimasi paket snapshot berfrekuensi tinggi akan ditentukan pada tahap sinkronisasi.
+- STUN publik digunakan untuk membantu ICE. Koneksi LAN biasanya dapat memakai host candidates, tetapi firewall, AP/client isolation, atau kebijakan jaringan dapat menghalangi koneksi.
+- TURN relay dapat diperlukan untuk jaringan tertentu; layanan TURN publik tidak diasumsikan tersedia.
+- Jika Host menutup browser atau terputus, room/pertandingan tidak memiliki host failover pada versi awal.
+- Jangan pernah menyimpan service-account key di frontend atau repository.
+- Jangan deploy sebagai multiplayer siap pakai sebelum pengujian dua browser dan aturan keamanan signaling diperiksa.
+
+## Status
+Tahap 1: helper signaling dibuat; menunggu konfigurasi Firebase milik pemilik project dan pengujian koneksi nyata.
+Tahap 2: lobby UI dan tes DataChannel dua browser.
