@@ -210,16 +210,22 @@ export async function joinRoom({
     await pc.setLocalDescription(offer);
     await update(peerRef, { offer: { type: offer.type, sdp: offer.sdp } });
 
+    let candidateWatch = null;
     const answerWatch = onValue(ref(db, `rooms/${code}/peers/${peerId}/answer`), async (snapshot) => {
       const answer = snapshot.val();
       if (!answer || pc.currentRemoteDescription) return;
-      await pc.setRemoteDescription(new RTCSessionDescription(answer));
-      onStatus({ type: "answer-received" });
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(answer));
+        onStatus({ type: "answer-received" });
+        // Start consuming host ICE only after the remote description is set.
+        // onChildAdded replays candidates that were written before this listener.
+        candidateWatch = watchCandidates(
+          ref(db, `rooms/${code}/peers/${peerId}/hostCandidates`), pc
+        );
+      } catch (error) {
+        onStatus({ type: "peer-error", error });
+      }
     });
-
-    const candidateWatch = watchCandidates(
-      ref(db, `rooms/${code}/peers/${peerId}/hostCandidates`), pc
-    );
 
     const rejectedWatch = onValue(ref(db, `rooms/${code}/peers/${peerId}/rejected`), (snapshot) => {
       if (snapshot.exists()) onStatus({ type: "rejected", message: snapshot.val() });
