@@ -195,7 +195,7 @@ export async function joinRoom({
 
   const peerId = makeId();
   const peerRef = ref(db, `rooms/${code}/peers/${peerId}`);
-  const pc = makePeerConnection();
+  const pc = makePeerConnection(onStatus, peerId);
   let channel = null;
   let closed = false;
 
