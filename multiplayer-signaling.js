@@ -36,6 +36,16 @@ function makeId() {
   return crypto.randomUUID();
 }
 
+function cleanName(value) {
+  return String(value || "Pemain").trim().replace(/[<>]/g, "").slice(0, 16) || "Pemain";
+}
+
+function candidateSummary(candidate) {
+  const raw = candidate?.candidate || "";
+  const type = raw.match(/\btyp\s+(host|srflx|prflx|relay)\b/i)?.[1] || "unknown";
+  return { candidateType: type, protocol: candidate?.protocol || "unknown" };
+}
+
 function makePeerConnection(onStatus = () => {}, peerId = "peer") {
   const pc = new RTCPeerConnection(RTC_CONFIG);
   pc.onicegatheringstatechange = () => onStatus({
@@ -50,22 +60,28 @@ function makePeerConnection(onStatus = () => {}, peerId = "peer") {
   pc.onsignalingstatechange = () => onStatus({
     type: "signaling-state", peerId, state: pc.signalingState
   });
+  pc.onicecandidateerror = (event) => onStatus({
+    type: "ice-candidate-error",
+    peerId,
+    errorCode: event.errorCode,
+    errorText: event.errorText,
+    url: event.url
+  });
   return pc;
 }
 
-function cleanName(value) {
-  return String(value || "Pemain").trim().replace(/[<>]/g, "").slice(0, 16) || "Pemain";
-}
-
-function watchCandidates(candidateRef, pc) {
+function watchCandidates(candidateRef, pc, onStatus, peerId, source) {
   return onChildAdded(candidateRef, async (snapshot) => {
     const candidate = snapshot.val();
     if (!candidate) return;
     try {
       await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      onStatus({ type: "ice-candidate-received", peerId, source, ...candidateSummary(candidate) });
     } catch (error) {
-      console.warn("ICE candidate belum dapat ditambahkan:", error);
+      onStatus({ type: "ice-candidate-add-error", peerId, source, message: error.message });
     }
+  }, (error) => {
+    onStatus({ type: "signaling-listener-error", peerId, source, message: error.message });
   });
 }
 
@@ -90,14 +106,17 @@ export async function createHostRoom({ name = "Host", onPeer = () => {}, onStatu
     createdAt: Date.now(),
     protocol: 1
   });
-  await onDisconnect(roomRef).remove();
 
+  // Jangan hapus ruang melalui onDisconnect: putus Firebase sementara dapat
+  // menghapus seluruh room walaupun tab Host masih terbuka.
   const peers = new Map();
+  const stoppingPeers = new Set();
   let closed = false;
 
   const stopPeer = async (peerId) => {
     const peer = peers.get(peerId);
-    if (!peer) return;
+    if (!peer || stoppingPeers.has(peerId)) return;
+    stoppingPeers.add(peerId);
     peer.stopCandidateWatch?.();
     peer.stopOfferWatch?.();
     peer.channel?.close();
@@ -105,17 +124,21 @@ export async function createHostRoom({ name = "Host", onPeer = () => {}, onStatu
     peers.delete(peerId);
     await remove(ref(db, `rooms/${roomCode}/peers/${peerId}`)).catch(() => {});
     onStatus({ type: "peer-left", peerId, connected: peers.size });
+    stoppingPeers.delete(peerId);
   };
 
   const stopIncoming = onChildAdded(ref(db, `rooms/${roomCode}/peers`), (snapshot) => {
     const peerId = snapshot.key;
     if (!peerId || peers.has(peerId) || closed) return;
+    onStatus({ type: "peer-request-seen", peerId });
     const peerRef = ref(db, `rooms/${roomCode}/peers/${peerId}`);
     let handled = false;
     const stopOfferWatch = onValue(ref(db, `rooms/${roomCode}/peers/${peerId}/offer`), async (offerSnapshot) => {
       const offer = offerSnapshot.val();
       if (!offer || handled || closed) return;
       handled = true;
+      onStatus({ type: "offer-received", peerId });
+
       if (peers.size >= MAX_GUESTS) {
         await update(peerRef, { rejected: "Room penuh." });
         return;
@@ -131,32 +154,45 @@ export async function createHostRoom({ name = "Host", onPeer = () => {}, onStatu
         onPeer({ peerId, channel });
       };
       channel.onclose = () => stopPeer(peerId);
-      channel.onerror = (event) => onStatus({ type: "peer-error", peerId, error: event });
+      channel.onerror = () => onStatus({ type: "peer-channel-error", peerId });
 
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          push(ref(db, `rooms/${roomCode}/peers/${peerId}/hostCandidates`), event.candidate.toJSON());
+      pc.onicecandidate = async (event) => {
+        if (!event.candidate) {
+          onStatus({ type: "ice-gathering-complete", peerId, side: "host" });
+          return;
+        }
+        const candidate = event.candidate.toJSON();
+        try {
+          await push(ref(db, `rooms/${roomCode}/peers/${peerId}/hostCandidates`), candidate);
+          onStatus({ type: "ice-candidate-sent", peerId, side: "host", ...candidateSummary(candidate) });
+        } catch (error) {
+          onStatus({ type: "ice-candidate-write-error", peerId, side: "host", message: error.message });
         }
       };
 
       try {
         await pc.setRemoteDescription(new RTCSessionDescription(offer));
         peer.stopCandidateWatch = watchCandidates(
-          ref(db, `rooms/${roomCode}/peers/${peerId}/playerCandidates`), pc
+          ref(db, `rooms/${roomCode}/peers/${peerId}/playerCandidates`),
+          pc, onStatus, peerId, "playerCandidates"
         );
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        const peerSnapshot = await get(peerRef);
         await update(peerRef, {
-          answer: { type: answer.type, sdp: answer.sdp },
-          playerName: cleanName(peerSnapshot.val()?.playerName),
+          answer: { type: pc.localDescription.type, sdp: pc.localDescription.sdp },
+          playerName: cleanName((await get(peerRef)).val()?.playerName),
           joinedAt: Date.now()
         });
+        onStatus({ type: "answer-sent", peerId });
       } catch (error) {
-        onStatus({ type: "peer-error", peerId, error });
+        onStatus({ type: "peer-error", peerId, message: error.message });
         await stopPeer(peerId);
       }
+    }, (error) => {
+      onStatus({ type: "signaling-listener-error", peerId, source: "offer", message: error.message });
     });
+  }, (error) => {
+    onStatus({ type: "signaling-listener-error", source: "peers", message: error.message });
   });
 
   onStatus({ type: "room-created", roomCode, maxPlayers: MAX_PLAYERS });
@@ -198,20 +234,31 @@ export async function joinRoom({
   const pc = makePeerConnection(onStatus, peerId);
   let channel = null;
   let closed = false;
+  let candidateWatch = null;
+  let answerProcessing = false;
 
   pc.ondatachannel = (event) => {
     channel = event.channel;
     channel.onopen = () => onStatus({ type: "connected", roomCode: code, peerId });
     channel.onmessage = (message) => {
       try { onData(JSON.parse(message.data)); }
-      catch (error) { onStatus({ type: "invalid-packet", error }); }
+      catch (error) { onStatus({ type: "invalid-packet", message: error.message }); }
     };
-    channel.onclose = () => onStatus({ type: "disconnected" });
+    channel.onclose = () => onStatus({ type: "disconnected", roomCode: code, peerId });
+    channel.onerror = () => onStatus({ type: "peer-channel-error", peerId });
   };
 
-  pc.onicecandidate = (event) => {
-    if (event.candidate) {
-      push(ref(db, `rooms/${code}/peers/${peerId}/playerCandidates`), event.candidate.toJSON());
+  pc.onicecandidate = async (event) => {
+    if (!event.candidate) {
+      onStatus({ type: "ice-gathering-complete", peerId, side: "guest" });
+      return;
+    }
+    const candidate = event.candidate.toJSON();
+    try {
+      await push(ref(db, `rooms/${code}/peers/${peerId}/playerCandidates`), candidate);
+      onStatus({ type: "ice-candidate-sent", peerId, side: "guest", ...candidateSummary(candidate) });
+    } catch (error) {
+      onStatus({ type: "ice-candidate-write-error", peerId, side: "guest", message: error.message });
     }
   };
 
@@ -221,23 +268,27 @@ export async function joinRoom({
   try {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    await update(peerRef, { offer: { type: offer.type, sdp: offer.sdp } });
+    await update(peerRef, {
+      offer: { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
+    });
+    onStatus({ type: "offer-sent", roomCode: code, peerId });
 
-    let candidateWatch = null;
     const answerWatch = onValue(ref(db, `rooms/${code}/peers/${peerId}/answer`), async (snapshot) => {
       const answer = snapshot.val();
-      if (!answer || pc.currentRemoteDescription) return;
+      if (!answer || pc.currentRemoteDescription || answerProcessing || closed) return;
+      answerProcessing = true;
       try {
         await pc.setRemoteDescription(new RTCSessionDescription(answer));
-        onStatus({ type: "answer-received" });
-        // Start consuming host ICE only after the remote description is set.
-        // onChildAdded replays candidates that were written before this listener.
+        onStatus({ type: "answer-received", roomCode: code, peerId });
         candidateWatch = watchCandidates(
-          ref(db, `rooms/${code}/peers/${peerId}/hostCandidates`), pc
+          ref(db, `rooms/${code}/peers/${peerId}/hostCandidates`),
+          pc, onStatus, peerId, "hostCandidates"
         );
       } catch (error) {
-        onStatus({ type: "peer-error", error });
+        onStatus({ type: "peer-error", peerId, message: error.message });
       }
+    }, (error) => {
+      onStatus({ type: "signaling-listener-error", peerId, source: "answer", message: error.message });
     });
 
     const rejectedWatch = onValue(ref(db, `rooms/${code}/peers/${peerId}/rejected`), (snapshot) => {
@@ -257,12 +308,12 @@ export async function joinRoom({
         if (closed) return;
         closed = true;
         answerWatch();
-        candidateWatch();
+        candidateWatch?.();
         rejectedWatch();
         channel?.close();
         pc.close();
         await remove(peerRef).catch(() => {});
-        onStatus({ type: "disconnected" });
+        onStatus({ type: "disconnected", roomCode: code, peerId });
       }
     };
   } catch (error) {
