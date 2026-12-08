@@ -85,3 +85,24 @@ const guest = await joinRoom({
 ## Status
 Tahap 1: helper signaling dibuat; menunggu konfigurasi Firebase milik pemilik project dan pengujian koneksi nyata.
 Tahap 2: lobby UI dan tes DataChannel dua browser.
+
+
+## Tahap 2 — halaman uji koneksi DataChannel
+File baru:
+- `multiplayer-test.html`: halaman pengujian terpisah, tidak mengganti `index.html`.
+
+Cara menguji setelah konfigurasi Firebase diisi:
+1. Jalankan/deploy branch ini pada origin HTTPS (Firebase Hosting cocok).
+2. Buka `multiplayer-test.html` pada browser Host.
+3. Klik **Buat ruang**, lalu bagikan kode 5 karakter.
+4. Buka halaman yang sama pada browser/perangkat kedua dan masukkan kode tersebut.
+5. Tunggu status DataChannel tersambung, lalu kirim pesan dua arah dan tekan **Kirim ping**.
+6. Catat hasil RTT dan uji juga dari perangkat berbeda pada Wi-Fi yang sama.
+
+Kriteria lulus awal:
+- Kedua browser menampilkan status DataChannel tersambung.
+- Pesan teks diterima dua arah.
+- Ping mendapat pong dan menampilkan RTT.
+- Menutup salah satu sisi membuat status sisi lain berubah/terputus.
+
+Halaman ini hanya menguji signaling dan transportasi data. Belum ada simulasi worm, sinkronisasi posisi, collision PvP, atau leaderboard. Pengujian nyata tetap diperlukan; penambahan file belum berarti koneksi sudah tervalidasi.
