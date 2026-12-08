@@ -93,50 +93,56 @@ export async function createHostRoom({ name = "Host", onPeer = () => {}, onStatu
     onStatus({ type: "peer-left", peerId, connected: peers.size });
   };
 
-  const stopIncoming = onChildAdded(ref(db, `rooms/${roomCode}/peers`), async (snapshot) => {
+  const stopIncoming = onChildAdded(ref(db, `rooms/${roomCode}/peers`), (snapshot) => {
     const peerId = snapshot.key;
-    const data = snapshot.val();
-    if (!peerId || !data?.offer || peers.has(peerId) || closed) return;
-
-    if (peers.size >= MAX_GUESTS) {
-      await update(ref(db, `rooms/${roomCode}/peers/${peerId}`), { rejected: "Room penuh." });
-      return;
-    }
-
-    const pc = makePeerConnection();
-    const channel = pc.createDataChannel("worm-zone-game", { ordered: true });
-    const peer = { pc, channel, stopCandidateWatch: null };
-    peers.set(peerId, peer);
-
-    channel.onopen = () => {
-      onStatus({ type: "peer-connected", peerId, connected: peers.size });
-      onPeer({ peerId, channel });
-    };
-    channel.onclose = () => stopPeer(peerId);
-    channel.onerror = (event) => onStatus({ type: "peer-error", peerId, error: event });
-
-    pc.onicecandidate = (event) => {
-      if (event.candidate) {
-        push(ref(db, `rooms/${roomCode}/peers/${peerId}/hostCandidates`), event.candidate.toJSON());
+    if (!peerId || peers.has(peerId) || closed) return;
+    const peerRef = ref(db, `rooms/${roomCode}/peers/${peerId}`);
+    let handled = false;
+    const stopOfferWatch = onValue(ref(db, `rooms/${roomCode}/peers/${peerId}/offer`), async (offerSnapshot) => {
+      const offer = offerSnapshot.val();
+      if (!offer || handled || closed) return;
+      handled = true;
+      if (peers.size >= MAX_GUESTS) {
+        await update(peerRef, { rejected: "Room penuh." });
+        return;
       }
-    };
 
-    try {
-      await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
-      peer.stopCandidateWatch = watchCandidates(
-        ref(db, `rooms/${roomCode}/peers/${peerId}/playerCandidates`), pc
-      );
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      await update(ref(db, `rooms/${roomCode}/peers/${peerId}`), {
-        answer: { type: answer.type, sdp: answer.sdp },
-        playerName: cleanName(data.playerName),
-        joinedAt: Date.now()
-      });
-    } catch (error) {
-      onStatus({ type: "peer-error", peerId, error });
-      await stopPeer(peerId);
-    }
+      const pc = makePeerConnection();
+      const channel = pc.createDataChannel("worm-zone-game", { ordered: true });
+      const peer = { pc, channel, stopCandidateWatch: null, stopOfferWatch };
+      peers.set(peerId, peer);
+
+      channel.onopen = () => {
+        onStatus({ type: "peer-connected", peerId, connected: peers.size });
+        onPeer({ peerId, channel });
+      };
+      channel.onclose = () => stopPeer(peerId);
+      channel.onerror = (event) => onStatus({ type: "peer-error", peerId, error: event });
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          push(ref(db, `rooms/${roomCode}/peers/${peerId}/hostCandidates`), event.candidate.toJSON());
+        }
+      };
+
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+        peer.stopCandidateWatch = watchCandidates(
+          ref(db, `rooms/${roomCode}/peers/${peerId}/playerCandidates`), pc
+        );
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        const peerSnapshot = await get(peerRef);
+        await update(peerRef, {
+          answer: { type: answer.type, sdp: answer.sdp },
+          playerName: cleanName(peerSnapshot.val()?.playerName),
+          joinedAt: Date.now()
+        });
+      } catch (error) {
+        onStatus({ type: "peer-error", peerId, error });
+        await stopPeer(peerId);
+      }
+    });
   });
 
   onStatus({ type: "room-created", roomCode, maxPlayers: MAX_PLAYERS });
