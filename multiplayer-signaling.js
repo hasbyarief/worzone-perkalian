@@ -17,7 +17,7 @@ let auth;
 let db;
 
 async function ensureFirebase() {
-  if (!firebaseConfig.apiKey || !firebaseConfig.databaseURL) {
+  if (!firebaseConfig.apiKey || firebaseConfig.apiKey.startsWith("ISI_") || !firebaseConfig.databaseURL || firebaseConfig.databaseURL.includes("ISI_")) {
     throw new Error("Lengkapi firebase-config.js dengan konfigurasi Web App dan Realtime Database.");
   }
   app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
@@ -86,6 +86,7 @@ export async function createHostRoom({ name = "Host", onPeer = () => {}, onStatu
     const peer = peers.get(peerId);
     if (!peer) return;
     peer.stopCandidateWatch?.();
+    peer.stopOfferWatch?.();
     peer.channel?.close();
     peer.pc.close();
     peers.delete(peerId);
