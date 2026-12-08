@@ -1,0 +1,247 @@
+import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import {
+  getDatabase, ref, get, set, update, remove, push,
+  onValue, onChildAdded, onDisconnect
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
+import { firebaseConfig } from "./firebase-config.js";
+
+const MAX_PLAYERS = 5;
+const MAX_GUESTS = MAX_PLAYERS - 1;
+const RTC_CONFIG = {
+  iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+};
+
+let app;
+let auth;
+let db;
+
+async function ensureFirebase() {
+  if (!firebaseConfig.apiKey || !firebaseConfig.databaseURL) {
+    throw new Error("Lengkapi firebase-config.js dengan konfigurasi Web App dan Realtime Database.");
+  }
+  app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
+  auth = getAuth(app);
+  db = getDatabase(app);
+  if (!auth.currentUser) await signInAnonymously(auth);
+  return auth.currentUser;
+}
+
+function makeRoomCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from({ length: 5 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+}
+
+function makeId() {
+  return crypto.randomUUID();
+}
+
+function makePeerConnection() {
+  return new RTCPeerConnection(RTC_CONFIG);
+}
+
+function cleanName(value) {
+  return String(value || "Pemain").trim().replace(/[<>]/g, "").slice(0, 16) || "Pemain";
+}
+
+function watchCandidates(candidateRef, pc) {
+  return onChildAdded(candidateRef, async (snapshot) => {
+    const candidate = snapshot.val();
+    if (!candidate) return;
+    try {
+      await pc.addIceCandidate(new RTCIceCandidate(candidate));
+    } catch (error) {
+      console.warn("ICE candidate belum dapat ditambahkan:", error);
+    }
+  });
+}
+
+/**
+ * Host creates a room and accepts up to four browser peers.
+ * Gameplay packets travel only through the returned WebRTC data channels.
+ */
+export async function createHostRoom({ name = "Host", onPeer = () => {}, onStatus = () => {} } = {}) {
+  const user = await ensureFirebase();
+  const hostId = makeId();
+  const roomCode = makeRoomCode();
+  const roomRef = ref(db, `rooms/${roomCode}`);
+
+  const roomResult = await get(roomRef);
+  if (roomResult.exists()) throw new Error("Kode ruang bentrok. Silakan coba lagi.");
+
+  await set(roomRef, {
+    hostId,
+    hostUid: user.uid,
+    hostName: cleanName(name),
+    status: "lobby",
+    createdAt: Date.now(),
+    protocol: 1
+  });
+  await onDisconnect(roomRef).remove();
+
+  const peers = new Map();
+  let closed = false;
+
+  const stopPeer = async (peerId) => {
+    const peer = peers.get(peerId);
+    if (!peer) return;
+    peer.stopCandidateWatch?.();
+    peer.channel?.close();
+    peer.pc.close();
+    peers.delete(peerId);
+    await remove(ref(db, `rooms/${roomCode}/peers/${peerId}`)).catch(() => {});
+    onStatus({ type: "peer-left", peerId, connected: peers.size });
+  };
+
+  const stopIncoming = onChildAdded(ref(db, `rooms/${roomCode}/peers`), async (snapshot) => {
+    const peerId = snapshot.key;
+    const data = snapshot.val();
+    if (!peerId || !data?.offer || peers.has(peerId) || closed) return;
+
+    if (peers.size >= MAX_GUESTS) {
+      await update(ref(db, `rooms/${roomCode}/peers/${peerId}`), { rejected: "Room penuh." });
+      return;
+    }
+
+    const pc = makePeerConnection();
+    const channel = pc.createDataChannel("worm-zone-game", { ordered: true });
+    const peer = { pc, channel, stopCandidateWatch: null };
+    peers.set(peerId, peer);
+
+    channel.onopen = () => {
+      onStatus({ type: "peer-connected", peerId, connected: peers.size });
+      onPeer({ peerId, channel });
+    };
+    channel.onclose = () => stopPeer(peerId);
+    channel.onerror = (event) => onStatus({ type: "peer-error", peerId, error: event });
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        push(ref(db, `rooms/${roomCode}/peers/${peerId}/hostCandidates`), event.candidate.toJSON());
+      }
+    };
+
+    try {
+      await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
+      peer.stopCandidateWatch = watchCandidates(
+        ref(db, `rooms/${roomCode}/peers/${peerId}/playerCandidates`), pc
+      );
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await update(ref(db, `rooms/${roomCode}/peers/${peerId}`), {
+        answer: { type: answer.type, sdp: answer.sdp },
+        playerName: cleanName(data.playerName),
+        joinedAt: Date.now()
+      });
+    } catch (error) {
+      onStatus({ type: "peer-error", peerId, error });
+      await stopPeer(peerId);
+    }
+  });
+
+  onStatus({ type: "room-created", roomCode, maxPlayers: MAX_PLAYERS });
+  return {
+    roomCode,
+    peers,
+    broadcast(payload) {
+      const packet = JSON.stringify(payload);
+      for (const { channel } of peers.values()) {
+        if (channel.readyState === "open") channel.send(packet);
+      }
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      stopIncoming();
+      await Promise.all([...peers.keys()].map(stopPeer));
+      await remove(roomRef).catch(() => {});
+      onStatus({ type: "room-closed" });
+    }
+  };
+}
+
+/** Guest joins a host room and receives the host-created data channel. */
+export async function joinRoom({
+  roomCode, name = "Pemain", onData = () => {}, onStatus = () => {}
+} = {}) {
+  await ensureFirebase();
+  const code = String(roomCode || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 5);
+  if (code.length !== 5) throw new Error("Kode ruang harus terdiri dari 5 karakter.");
+
+  const roomRef = ref(db, `rooms/${code}`);
+  const roomSnapshot = await get(roomRef);
+  const room = roomSnapshot.val();
+  if (!room || room.status !== "lobby") throw new Error("Ruang tidak ditemukan atau pertandingan sudah dimulai.");
+
+  const peerId = makeId();
+  const peerRef = ref(db, `rooms/${code}/peers/${peerId}`);
+  const pc = makePeerConnection();
+  let channel = null;
+  let closed = false;
+
+  pc.ondatachannel = (event) => {
+    channel = event.channel;
+    channel.onopen = () => onStatus({ type: "connected", roomCode: code, peerId });
+    channel.onmessage = (message) => {
+      try { onData(JSON.parse(message.data)); }
+      catch (error) { onStatus({ type: "invalid-packet", error }); }
+    };
+    channel.onclose = () => onStatus({ type: "disconnected" });
+  };
+
+  pc.onicecandidate = (event) => {
+    if (event.candidate) {
+      push(ref(db, `rooms/${code}/peers/${peerId}/playerCandidates`), event.candidate.toJSON());
+    }
+  };
+
+  await set(peerRef, { playerName: cleanName(name), createdAt: Date.now() });
+  await onDisconnect(peerRef).remove();
+
+  try {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await update(peerRef, { offer: { type: offer.type, sdp: offer.sdp } });
+
+    const answerWatch = onValue(ref(db, `rooms/${code}/peers/${peerId}/answer`), async (snapshot) => {
+      const answer = snapshot.val();
+      if (!answer || pc.currentRemoteDescription) return;
+      await pc.setRemoteDescription(new RTCSessionDescription(answer));
+      onStatus({ type: "answer-received" });
+    });
+
+    const candidateWatch = watchCandidates(
+      ref(db, `rooms/${code}/peers/${peerId}/hostCandidates`), pc
+    );
+
+    const rejectedWatch = onValue(ref(db, `rooms/${code}/peers/${peerId}/rejected`), (snapshot) => {
+      if (snapshot.exists()) onStatus({ type: "rejected", message: snapshot.val() });
+    });
+
+    return {
+      roomCode: code,
+      peerId,
+      hostName: room.hostName || "Host",
+      get channel() { return channel; },
+      send(payload) {
+        if (!channel || channel.readyState !== "open") throw new Error("Koneksi ke Host belum siap.");
+        channel.send(JSON.stringify(payload));
+      },
+      async close() {
+        if (closed) return;
+        closed = true;
+        answerWatch();
+        candidateWatch();
+        rejectedWatch();
+        channel?.close();
+        pc.close();
+        await remove(peerRef).catch(() => {});
+        onStatus({ type: "disconnected" });
+      }
+    };
+  } catch (error) {
+    pc.close();
+    await remove(peerRef).catch(() => {});
+    throw error;
+  }
+}
