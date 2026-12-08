@@ -36,8 +36,21 @@ function makeId() {
   return crypto.randomUUID();
 }
 
-function makePeerConnection() {
-  return new RTCPeerConnection(RTC_CONFIG);
+function makePeerConnection(onStatus = () => {}, peerId = "peer") {
+  const pc = new RTCPeerConnection(RTC_CONFIG);
+  pc.onicegatheringstatechange = () => onStatus({
+    type: "ice-gathering-state", peerId, state: pc.iceGatheringState
+  });
+  pc.oniceconnectionstatechange = () => onStatus({
+    type: "ice-connection-state", peerId, state: pc.iceConnectionState
+  });
+  pc.onconnectionstatechange = () => onStatus({
+    type: "connection-state", peerId, state: pc.connectionState
+  });
+  pc.onsignalingstatechange = () => onStatus({
+    type: "signaling-state", peerId, state: pc.signalingState
+  });
+  return pc;
 }
 
 function cleanName(value) {
@@ -108,7 +121,7 @@ export async function createHostRoom({ name = "Host", onPeer = () => {}, onStatu
         return;
       }
 
-      const pc = makePeerConnection();
+      const pc = makePeerConnection(onStatus, peerId);
       const channel = pc.createDataChannel("worm-zone-game", { ordered: true });
       const peer = { pc, channel, stopCandidateWatch: null, stopOfferWatch };
       peers.set(peerId, peer);
