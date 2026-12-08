@@ -1,11 +1,12 @@
-// Salin konfigurasi dari Firebase Console > Project settings > Your apps > Web app.
-// Konfigurasi Firebase Web boleh berada di frontend; jangan pernah memasukkan service-account key.
+// Firebase Web App: cacing-perkalian
+// Konfigurasi client-side; jangan pernah memasukkan service-account key di sini.
 export const firebaseConfig = {
-  apiKey: "ISI_API_KEY",
-  authDomain: "ISI_PROJECT_ID.firebaseapp.com",
-  databaseURL: "https://ISI_DATABASE_NAME-default-rtdb.asia-southeast1.firebasedatabase.app",
-  projectId: "ISI_PROJECT_ID",
-  storageBucket: "ISI_PROJECT_ID.appspot.com",
-  messagingSenderId: "ISI_MESSAGING_SENDER_ID",
-  appId: "ISI_APP_ID"
+  apiKey: "AIzaSyBXRc7_RtkTY07fVmrqNtVGSWMjOc72XWs",
+  authDomain: "cacing-perkalian.firebaseapp.com",
+  databaseURL: "https://cacing-perkalian-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "cacing-perkalian",
+  storageBucket: "cacing-perkalian.firebasestorage.app",
+  messagingSenderId: "203558171916",
+  appId: "1:203558171916:web:734b9cf73b784951e4c529",
+  measurementId: "G-9KJ46JDW91"
 };
