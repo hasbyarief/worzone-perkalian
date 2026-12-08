@@ -122,7 +122,10 @@
     }
     function handleStatus(event) {
       if (!event || !event.type) return;
-      log("Status: " + event.type + (event.message ? " — " + event.message : ""));
+      const details = { ...event };
+      delete details.type;
+      const detailText = Object.keys(details).length ? " — " + JSON.stringify(details) : "";
+      log("Status: " + event.type + detailText);
       if (event.type === "connected") {
         status("Terhubung ke Host. DataChannel siap.");
         enableMessaging(true);
